@@ -1,0 +1,7 @@
+{
+  "idleMinutes": 15,
+  "minRamMB": 400,
+  "ignore": [],
+  "notify": true,
+  "freed": { "count": 0, "ramMB": 0, "vramMB": 0, "since": "2026-12-01" }
+}

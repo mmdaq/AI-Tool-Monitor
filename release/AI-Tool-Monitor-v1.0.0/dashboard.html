@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 进程监控台</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#151b23; --panel2:#1a222c; --line:#232b36;
+  --text:#e3e9f0; --muted:#8b96a5; --dim:#5d6773;
+  --green:#3ecf8e; --amber:#f2b34b; --red:#ef5a5f; --blue:#5aa2f0; --cyan:#39c5cf;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);
+  font:13px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+.mono{font-family:"Cascadia Mono",Consolas,monospace}
+.wrap{max-width:1500px;margin:0 auto;padding:16px 22px 36px}
+
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-bottom:12px}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 10px var(--green);flex:none}
+.dot.off{background:var(--red);box-shadow:0 0 10px var(--red)}
+h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.3px;white-space:nowrap}
+.sub{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hdr-right{display:flex;align-items:center;gap:10px;flex:none;position:relative}
+.clock{color:var(--muted);font-size:12.5px}
+label.sel{color:var(--muted);font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer}
+select{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:7px;
+  padding:5px 8px;font-size:12px;outline:none}
+select:focus{border-color:var(--blue)}
+.btn{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;
+  padding:6px 12px;font-size:12.5px;cursor:pointer;transition:.15s;white-space:nowrap}
+.btn:hover{border-color:#38424f;background:#202934}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.danger{border-color:#5a2a2d;color:#ffb4b6;background:#2a1619}
+.btn.danger:hover{background:#3a1c20;border-color:#7d3a3e}
+.btn.ghost{background:transparent;color:var(--muted)}
+.btn.primary{background:#123a2c;border-color:#1f5a44;color:#9ef0c6;font-weight:600}
+.btn.primary:hover{background:#164733}
+
+/* 结论条 */
+.concl{display:flex;align-items:center;justify-content:space-between;gap:18px;
+  background:linear-gradient(90deg,#1d2420,#161d22 60%);border:1px solid #2a3a32;border-radius:12px;
+  padding:13px 16px;margin-bottom:12px}
+.concl.warn{background:linear-gradient(90deg,#2a2314,#1b1f22 65%);border-color:#4a3d1c}
+.concl.calm{background:linear-gradient(90deg,#16241d,#151b23 65%);border-color:#22412f}
+.concl .txt{min-width:0}
+.concl .mainline{font-size:15.5px;font-weight:600;letter-spacing:.2px}
+.concl .mainline b{color:var(--amber)}
+.concl .subline{color:var(--muted);font-size:12.5px;margin-top:3px;overflow:hidden;text-overflow:ellipsis}
+.concl .subline b{color:var(--text);font-weight:600}
+
+/* 采集异常 */
+.warnbar{background:#2a2314;border:1px solid #4a3d1c;color:#f2b34b;border-radius:9px;
+  padding:8px 12px;font-size:12px;margin-bottom:10px;line-height:1.6}
+
+/* 卡片 */
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:11px 14px 6px;position:relative;overflow:hidden}
+.card .c-head{display:flex;align-items:baseline;gap:8px;color:var(--muted);font-size:12px;letter-spacing:.4px}
+.card .c-head b{color:var(--text);font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card .c-main{display:flex;align-items:baseline;gap:3px;margin-top:5px}
+.big{font-size:25px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1}
+.unit{color:var(--muted);font-size:12px}
+.card .sub2{color:var(--muted);font-size:11.5px;margin-top:2px;font-variant-numeric:tabular-nums;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card canvas{display:block;width:100%;height:30px;margin-top:5px;opacity:.9}
+.card .meterbar{height:4px;border-radius:3px;background:var(--panel2);margin-top:7px;overflow:hidden}
+.card .meterbar i{display:block;height:100%;border-radius:3px;transition:width .35s ease}
+
+/* 操作条 */
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:4px 0 10px;flex-wrap:wrap}
+.stat{color:var(--muted);font-size:12.5px}
+.stat b{color:var(--text)}
+.stat .amber{color:var(--amber)}
+
+/* 表格 */
+.tablewrap{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+table.simple th.dcol, table.simple td.dcol{display:none}
+thead th{background:#111820;color:var(--muted);font-weight:500;text-align:right;padding:9px 10px;
+  border-bottom:1px solid var(--line);white-space:nowrap;font-size:11.5px}
+thead th.l{text-align:left}
+thead th.c{text-align:center}
+tbody td{padding:8px 10px;border-bottom:1px solid #1b232d;text-align:right;font-variant-numeric:tabular-nums;
+  white-space:nowrap;color:var(--text)}
+tbody td.l{text-align:left}
+tbody td.c{text-align:center;color:var(--muted)}
+tbody tr:hover{background:#121a23}
+tbody tr:last-child td{border-bottom:0}
+tr.sysrow{opacity:.62}
+tr.child td{background:#10161d;color:var(--muted);font-size:12px;border-bottom:1px solid #17202a}
+tr.child:hover td{background:#131b24}
+tr td:first-child{width:44px}
+.name{display:flex;align-items:center;gap:8px;min-width:0}
+.caret{width:12px;color:var(--dim);cursor:pointer;flex:none;user-select:none;text-align:center}
+.name .bar-vert{width:3px;height:16px;border-radius:2px;flex:none}
+.name .txt{overflow:hidden;text-overflow:ellipsis;max-width:200px}
+.name .cnt{color:var(--dim);font-size:11px}
+.tag{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;
+  background:#1c2531;border:1px solid #26303c;color:#b9c4d0}
+.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:500;border:1px solid transparent}
+.pill.busy{background:#0f2a31;color:var(--cyan);border-color:#164a54}
+.pill.active{background:#12243a;color:var(--blue);border-color:#1d3a5c}
+.pill.idle{background:#16241d;color:var(--green);border-color:#22412f}
+.pill.clean{background:#2a2314;color:var(--amber);border-color:#4a3d1c}
+.pill.calm{background:#16241d;color:var(--green);border-color:#22412f}
+.pill.sys{background:#1b2027;color:var(--dim);border-color:#28313b}
+.sug{font-size:12px;font-weight:600;display:block}
+.sug.clean{color:var(--amber)}
+.sug.keep{color:var(--muted);font-weight:400}
+.sug.busy{color:var(--cyan)}
+.sug.sys{color:var(--dim);font-weight:400}
+.why{font-size:11px;color:var(--dim);display:block;overflow:hidden;text-overflow:ellipsis;max-width:420px}
+td.op{text-align:center}
+.killbtn{background:transparent;border:1px solid #4a2c2f;color:#f19096;border-radius:7px;
+  padding:3px 10px;font-size:11.5px;cursor:pointer}
+.killbtn:hover{background:#301a1d;border-color:#7d3a3e;color:#ffb4b6}
+.killbtn.force{border-color:#3a3f47;color:var(--muted)}
+.killbtn.force:hover{border-color:#4a2c2f;color:#f19096;background:#241a1c}
+.killbtn:disabled{border-color:#262e38;color:var(--dim);cursor:not-allowed;background:transparent}
+.ignbtn{background:transparent;border:1px solid #2b3540;color:var(--dim);border-radius:7px;
+  padding:3px 8px;font-size:11.5px;cursor:pointer;margin-right:6px}
+.ignbtn:hover{border-color:#3d4a58;color:var(--muted)}
+input[type=checkbox]{width:14px;height:14px;accent-color:#4a90d9;cursor:pointer;vertical-align:middle}
+.empty{padding:44px;text-align:center;color:var(--dim)}
+footer{margin-top:12px;color:var(--dim);font-size:11.5px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+
+/* 忽略名单浮层 */
+.ipanel{position:absolute;right:0;top:34px;width:280px;background:#1b232e;border:1px solid #2c3846;
+  border-radius:10px;padding:10px 12px;box-shadow:0 12px 30px rgba(0,0,0,.5);z-index:8}
+.ipanel .iph{color:var(--muted);font-size:11.5px;margin-bottom:6px}
+.ipanel .ipi{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;
+  border-bottom:1px solid #232b36;font-size:12px}
+.ipanel .ipi:last-child{border-bottom:0}
+.ipanel .ipi span{overflow:hidden;text-overflow:ellipsis}
+.ipanel .ipi button{background:transparent;border:1px solid #2c3846;color:var(--muted);border-radius:6px;
+  padding:2px 8px;font-size:11px;cursor:pointer}
+.ipanel .ipi button:hover{color:var(--text);border-color:#3a4a5c}
+
+#toast{position:fixed;right:22px;bottom:22px;display:flex;flex-direction:column;gap:8px;z-index:9}
+.tst{background:#1b232e;border:1px solid #2c3846;border-left:3px solid var(--green);
+  color:var(--text);padding:9px 14px;border-radius:8px;font-size:12.5px;max-width:520px;
+  box-shadow:0 8px 24px rgba(0,0,0,.45);animation:in .18s ease}
+.tst.err{border-left-color:var(--red)}
+@keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@media(max-width:1100px){.cards{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:760px){
+  .cards{grid-template-columns:1fr}
+  .concl{flex-direction:column;align-items:flex-start}
+  .why{max-width:220px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="dot" id="dot"></span>
+      <h1>AI 进程监控台</h1>
+      <span class="sub">谁在空转、白占多少内存，一眼看清</span>
+    </div>
+    <div class="hdr-right">
+      <span class="clock mono" id="clock">--:--:--</span>
+      <label class="sel">空闲阈值
+        <select id="thr">
+          <option value="5">5 分钟</option>
+          <option value="10">10 分钟</option>
+          <option value="15" selected>15 分钟</option>
+          <option value="30">30 分钟</option>
+          <option value="60">60 分钟</option>
+        </select>
+      </label>
+      <button class="btn ghost" id="mode">详情</button>
+      <button class="btn ghost" id="ignoreBtn">忽略名单 (<span id="ignCount">0</span>)</button>
+      <button class="btn ghost" id="pause">暂停刷新</button>
+      <div class="ipanel" id="ipanel" hidden>
+        <div class="iph">这些应用不再出现在列表里</div>
+        <div id="ipList"></div>
+      </div>
+    </div>
+  </header>
+
+  <div class="concl calm" id="concl">
+    <div class="txt">
+      <div class="mainline" id="conclMain">正在读取…</div>
+      <div class="subline" id="conclSub"></div>
+    </div>
+    <div class="hdr-right">
+      <button class="btn primary" id="release" hidden>一键释放</button>
+    </div>
+  </div>
+
+  <div class="warnbar" id="warnbar" hidden></div>
+
+  <section class="cards">
+    <div class="card">
+      <div class="c-head">GPU 利用率 <b id="gpuName">-</b></div>
+      <div class="c-main"><span class="big" id="gpuUtil">0</span><span class="unit" id="gpuUnit">%</span></div>
+      <div class="sub2" id="gpuSub">-</div>
+      <canvas id="spGpu"></canvas>
+    </div>
+    <div class="card">
+      <div class="c-head">显卡内存</div>
+      <div class="c-main"><span class="big" id="vramUsed">0</span><span class="unit" id="vramUnit">GB</span></div>
+      <div class="sub2" id="vramSub">/ -</div>
+      <div class="meterbar"><i id="vramBar" style="width:0%;background:var(--amber)"></i></div>
+      <canvas id="spVram"></canvas>
+    </div>
+    <div class="card">
+      <div class="c-head">CPU 占用 <b id="cores">-</b></div>
+      <div class="c-main"><span class="big" id="cpu">0</span><span class="unit">%</span></div>
+      <div class="sub2" id="cpuSub">系统总占用</div>
+      <canvas id="spCpu"></canvas>
+    </div>
+    <div class="card">
+      <div class="c-head">系统内存</div>
+      <div class="c-main"><span class="big" id="ramUsed">0</span><span class="unit" id="ramUnit">GB</span></div>
+      <div class="sub2" id="ramSub">/ -</div>
+      <div class="meterbar"><i id="ramBar" style="width:0%;background:var(--blue)"></i></div>
+      <canvas id="spRam"></canvas>
+    </div>
+  </section>
+
+  <section class="bar">
+    <div class="stat" id="stat">等待数据…</div>
+    <div class="hdr-right">
+      <label class="sel"><input type="checkbox" id="showSys"> 显示系统进程</label>
+      <button class="btn ghost" id="clearSel">清空选择</button>
+      <button class="btn danger" id="killSel" disabled>结束选中 (0)</button>
+    </div>
+  </section>
+
+  <section class="tablewrap">
+    <table id="tbl" class="simple">
+      <thead>
+        <tr>
+          <th class="c"></th>
+          <th class="l">应用</th>
+          <th class="l dcol">类型</th>
+          <th class="dcol">进程</th>
+          <th class="dcol">端口</th>
+          <th class="l">调用来源</th>
+          <th class="l">状态</th>
+          <th>空闲</th>
+          <th>内存</th>
+          <th>显卡内存</th>
+          <th class="dcol">GPU</th>
+          <th class="dcol">CPU</th>
+          <th class="l">建议</th>
+          <th class="c">操作</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+    <div class="empty" id="empty" hidden>当前没有需要关注的应用</div>
+  </section>
+
+  <footer>
+    <span>系统进程受保护不可结束；正在跑任务的要点「强制结束」并二次确认；接口探不到时只标“疑似空闲”；空闲判定 = 队列/槽位无任务 + 无 GPU/CPU 活动 + 超过阈值</span>
+    <span id="foot2">采集 -- ms</span>
+  </footer>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const state = {
+  paused:false, data:null, sel:new Set(), expanded:new Set(), token:'',
+  showSys:false, detail:false, timer:null, lastEventTime:''
+};
+try {
+  state.detail = localStorage.getItem('aimon.detail') === '1';
+  state.showSys = localStorage.getItem('aimon.showSys') === '1';
+} catch(e) {}
+// 也支持用地址参数直接进某个视图：?d=1 详情，?s=1 显示系统进程
+try {
+  const q = new URLSearchParams(location.search);
+  if(q.get('d') === '1') state.detail = true;
+  if(q.get('s') === '1') state.showSys = true;
+} catch(e) {}
+
+/* ---------- helpers ---------- */
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function fmtMB(mb){
+  if(!mb) return '0';
+  if(mb >= 1024) return (mb/1024).toFixed(1) + ' GB';
+  return Math.round(mb) + ' MB';
+}
+function splitMB(mb){
+  if(mb >= 1024) return [(mb/1024).toFixed(1), 'GB'];
+  return [Math.round(mb), 'MB'];
+}
+function toast(text, ok=true){
+  const el = document.createElement('div');
+  el.className = 'tst' + (ok ? '' : ' err');
+  el.textContent = text;
+  $('toast').appendChild(el);
+  setTimeout(()=>{ el.style.opacity='0'; el.style.transform='translateY(6px)'; el.style.transition='.3s';
+    setTimeout(()=>el.remove(),320); }, 4200);
+}
+function memText(ram, vram){
+  const parts = [];
+  if(ram) parts.push(fmtMB(ram) + ' 内存');
+  if(vram) parts.push(fmtMB(vram) + ' 显卡内存');
+  return parts.length ? parts.join(' + ') : '占用很小';
+}
+
+/* ---------- sparkline ---------- */
+function drawSpark(id, arr, color){
+  const cv = $(id); if(!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 200, h = 30;
+  if(cv.width !== Math.round(w*dpr)){ cv.width = Math.round(w*dpr); cv.height = Math.round(h*dpr); }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  if(!arr || arr.length < 2){
+    if(!arr){ ctx.clearRect(0,0,w,h); return; }
+    ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0,h-1); ctx.lineTo(w,h-1); ctx.stroke(); return;
+  }
+  let max = Math.max(...arr), min = Math.min(...arr);
+  if(max === min) max = min + 1;
+  if(max < 10) max = 10;
+  const n = arr.length, x = i => (i/(n-1))*(w-2)+1, y = v => h-3-((v-min)/(max-min))*(h-8);
+  ctx.beginPath();
+  arr.forEach((v,i)=>{ i?ctx.lineTo(x(i),y(v)):ctx.moveTo(x(i),y(v)); });
+  ctx.strokeStyle = color; ctx.lineWidth = 1.4; ctx.stroke();
+  ctx.beginPath();
+  arr.forEach((v,i)=>{ i?ctx.lineTo(x(i),y(v)):ctx.moveTo(x(i),y(v)); });
+  ctx.lineTo(x(n-1), h); ctx.lineTo(x(0), h); ctx.closePath();
+  const g = ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0, color + '55'); g.addColorStop(1, color + '00');
+  ctx.fillStyle = g; ctx.fill();
+}
+
+/* ---------- 卡片 ---------- */
+function renderSys(d){
+  const g = d.sys.gpu;
+  if(g){
+    $('gpuName').textContent = (g.name||'').replace(/NVIDIA /,'').replace(/ Laptop GPU/,'');
+    $('gpuUtil').textContent = Math.round(g.util);
+    $('gpuUnit').hidden = false;
+    const bits = [];
+    if(g.temp != null) bits.push(`温度 ${Math.round(g.temp)}°C`);
+    if(g.power != null) bits.push(`功耗 ${(Math.round(g.power*10)/10)}W`);
+    if(g.fan != null) bits.push(`风扇 ${Math.round(g.fan)}%`);
+    $('gpuSub').textContent = bits.length ? bits.join(' · ') : '驱动未提供温度/功耗数据';
+    drawSpark('spGpu', g ? d.hist.gpu : null, '#3ecf8e');
+  } else {
+    $('gpuName').textContent = '未检测到显卡';
+    $('gpuUtil').textContent = '—';
+    $('gpuUnit').hidden = true;
+    $('gpuSub').textContent = 'GPU 卡片不可用';
+  }
+  const [vu, vun] = splitMB(g?g.memUsed:0);
+  $('vramUsed').textContent = g ? vu : '—'; $('vramUnit').textContent = g ? vun : '';
+  $('vramSub').textContent = g ? ('/ ' + fmtMB(g.memTotal)) : 'nvidia-smi 不可用';
+  const vpct = g && g.memTotal ? (g.memUsed/g.memTotal*100) : 0;
+  $('vramBar').style.width = vpct.toFixed(0) + '%';
+  $('vramBar').style.background = vpct > 90 ? 'var(--red)' : vpct > 70 ? 'var(--amber)' : 'var(--green)';
+  drawSpark('spVram', g ? d.hist.vram : null, '#f2b34b');
+
+  $('cpu').textContent = Math.round(d.sys.cpu);
+  $('cores').textContent = d.sys.cores + ' 线程';
+  $('cpuSub').textContent = `系统总占用 · ${d.sys.procCount} 个进程`;
+  drawSpark('spCpu', d.hist.cpu, '#5aa2f0');
+
+  const [ru, run] = splitMB(d.sys.ramUsed);
+  $('ramUsed').textContent = ru; $('ramUnit').textContent = run;
+  $('ramSub').textContent = '/ ' + fmtMB(d.sys.ramTotal);
+  const rpct = d.sys.ramUsed/d.sys.ramTotal*100;
+  $('ramBar').style.width = rpct.toFixed(0) + '%';
+  $('ramBar').style.background = rpct > 88 ? 'var(--red)' : rpct > 70 ? 'var(--amber)' : 'var(--blue)';
+  drawSpark('spRam', d.hist.ram, '#8b96a5');
+}
+
+/* ---------- 结论条 ---------- */
+function renderConcl(d){
+  const s = d.stats, top = d.top;
+  const box = $('concl'), main = $('conclMain'), sub = $('conclSub'), btn = $('release');
+  let cls = 'calm', html = '', subHtml = '';
+
+  if(s.cleanable > 0 && top){
+    cls = 'warn';
+    html = `<b>${s.cleanable} 个应用在空转</b>，白占 <b>${fmtMB(s.freeRam)}</b> 内存`
+         + (s.freeVram ? ` + <b>${fmtMB(s.freeVram)}</b> 显卡内存` : '');
+    const topWhat = top.vramMB > 0
+      ? `${fmtMB(top.vramMB)} 显卡内存`
+      : `${fmtMB(top.ramMB)} 内存`;
+    subHtml = `最该关的是 <b>${esc(top.label)}</b>${top.count>1?`（${top.count} 个进程）`:''} —— 占着 ${topWhat}。${esc(top.why||'')}`;
+    btn.hidden = false;
+    btn.textContent = `一键释放 ${s.cleanable} 个`;
+    btn.disabled = false;
+  } else if(s.idleBig > 0 && top){
+    cls = '';
+    html = `暂时没有确定能关的程序，但 <b>${s.idleBig} 个应用</b>还占着 ${fmtMB(s.idleRam + s.idleVram)}`;
+    const warm = (top.idleSec || 0) < (d.threshold || 900);
+    subHtml = `占得最多的是 <b>${esc(top.label)}</b>，${warm
+      ? `刚跑完（空闲 ${esc(top.idleText)}）但占用还没退`
+      : `已空闲 ${esc(top.idleText)}`}、占 ${memText(top.ramMB, top.vramMB)}。关不关由你判断。`;
+    btn.hidden = true;
+  } else {
+    html = `现在没有明显在空转的程序，内存很干净`;
+    subHtml = `内存 ${fmtMB(d.sys.ramUsed)} / ${fmtMB(d.sys.ramTotal)}（${Math.round(d.sys.ramUsed/d.sys.ramTotal*100)}%）`
+      + (d.sys.gpu ? ` · 显卡内存 ${fmtMB(d.sys.gpu.memUsed)} / ${fmtMB(d.sys.gpu.memTotal)}` : '');
+    btn.hidden = true;
+  }
+  box.className = 'concl ' + cls;
+  main.innerHTML = html;
+  sub.innerHTML = subHtml;
+}
+
+/* ---------- 表格 ---------- */
+function srcText(o){
+  if(o.src && o.src.length) return o.src;
+  if(o.srcWho && o.srcWho.length) return o.srcWho + ' 已连接';
+  return '—';
+}
+function rowHtml(r){
+  const dotColor = r.status==='busy' ? 'var(--cyan)' : r.status==='active' ? 'var(--blue)'
+    : r.tier==='protected' ? 'var(--dim)' : (r.canClean ? 'var(--amber)' : 'var(--green)');
+  const pillClass = r.status==='busy' ? 'busy' : r.status==='active' ? 'active'
+    : r.status==='system' ? 'sys' : (r.canClean ? 'clean' : 'idle');
+  const sugClass = r.status==='busy' ? 'busy' : r.status==='system' ? 'sys' : (r.canClean ? 'clean' : 'keep');
+  const checked = state.sel.has(r.key) ? 'checked' : '';
+  const open = state.expanded.has(r.key);
+  const busy = r.status==='busy';
+  const killLabel = busy ? '强制结束' : (r.tier==='caution' ? '强制' : '结束');
+  const killClass = (busy || r.tier==='caution') ? 'killbtn force' : 'killbtn';
+  const killDisabled = r.canKill ? '' : `disabled title="${esc(r.tier==='protected' ? (r.guardWhy||'受保护进程') : '已锁定')}"`;
+  const ign = r.tier==='protected' ? '' : `<button class="ignbtn" data-ign="${esc(r.key)}" title="以后不再列出这个应用">忽略</button>`;
+  const caret = r.children.length > 1
+    ? `<span class="caret" data-exp="${esc(r.key)}">${open?'▾':'▸'}</span>`
+    : '<span class="caret"></span>';
+  return `<tr class="${r.tier==='protected'?'sysrow':''}">
+    <td class="c"><div class="name" style="gap:4px">
+      ${caret}<input type="checkbox" data-sel="${esc(r.key)}" ${checked} ${r.canKill?'':'disabled'}>
+    </div></td>
+    <td class="l"><div class="name"><span class="bar-vert" style="background:${dotColor}"></span>
+      <span class="txt" title="${esc(r.label)}">${esc(r.label)}</span>
+      ${r.count>1?`<span class="cnt">${r.count} 个进程</span>`:''}</div></td>
+    <td class="l dcol"><span class="tag">${esc(r.tag)}</span></td>
+    <td class="dcol">${r.count}</td>
+    <td class="dcol">${r.port ? r.port : '—'}</td>
+    <td class="l"><span class="why" title="${esc(r.srcWho ? ('接口当前连着：' + r.srcWho) : '')}">${esc(srcText(r))}</span></td>
+    <td class="l"><span class="pill ${pillClass}">${esc(r.statusText)}</span></td>
+    <td>${esc(r.idleText)}</td>
+    <td>${fmtMB(r.ramMB)}</td>
+    <td>${r.vramMB ? fmtMB(r.vramMB) : '—'}</td>
+    <td class="dcol">${r.gpu ? Math.round(r.gpu)+'%' : '0%'}</td>
+    <td class="dcol">${r.cpu ? r.cpu.toFixed(1)+'%' : '0%'}</td>
+    <td class="l"><span class="sug ${sugClass}">${esc(r.suggest)}</span>
+      <span class="why" title="${esc(r.why||'')}">${esc(r.why||'')}</span></td>
+    <td class="op">${ign}<button class="${killClass}" data-kill="${esc(r.key)}" ${killDisabled}>${killLabel}</button></td>
+  </tr>`;
+}
+
+function childHtml(r){
+  const kids = r.children.map(c => `<tr class="child">
+    <td></td>
+    <td class="l" style="padding-left:22px"><span class="mono" style="color:var(--dim)">└ ${esc(c.name)}</span>
+      <span class="mono" style="color:var(--dim);font-size:11px">PID ${c.pid}</span></td>
+    <td class="l dcol"><span class="tag">${esc(c.tier==='protected'?'系统':'子进程')}</span></td>
+    <td class="dcol">—</td>
+    <td class="dcol">${c.port ? c.port : '—'}</td>
+    <td class="l"><span class="why">${esc(srcText(c))}</span></td>
+    <td class="l">${esc(c.statusText)}</td>
+    <td>${esc(c.idleText)}</td>
+    <td>${fmtMB(c.ramMB)}</td>
+    <td>${c.vramMB ? fmtMB(c.vramMB) : '—'}</td>
+    <td class="dcol">${c.gpu ? Math.round(c.gpu)+'%' : '0%'}</td>
+    <td class="dcol">${c.cpu ? c.cpu.toFixed(1)+'%' : '0%'}</td>
+    <td class="l"><span class="why">${esc(c.effNote || c.note || '')}</span></td>
+    <td class="op"><button class="killbtn force" data-killpid="${c.pid}" ${c.canKill?'':'disabled'}>${c.status==='busy'?'强制':''}结束</button></td>
+  </tr>`).join('');
+  return kids;
+}
+
+function renderRows(d){
+  const all = d.rows || [];
+  const sysCount = all.filter(r=>r.tier==='protected').length;
+  const rows = state.showSys ? all : all.filter(r=>r.tier!=='protected');
+  $('empty').hidden = rows.length > 0;
+  $('tbl').className = state.detail ? '' : 'simple';
+  $('tbody').innerHTML = rows.map(r => rowHtml(r) + (state.expanded.has(r.key) ? childHtml(r) : '')).join('');
+
+  $('tbody').querySelectorAll('input[data-sel]').forEach(cb=>{
+    cb.onchange = () => {
+      const k = cb.dataset.sel;
+      cb.checked ? state.sel.add(k) : state.sel.delete(k);
+      updateSelUI();
+    };
+  });
+  $('tbody').querySelectorAll('.caret[data-exp]').forEach(el=>{
+    el.onclick = () => {
+      const k = el.dataset.exp;
+      state.expanded.has(k) ? state.expanded.delete(k) : state.expanded.add(k);
+      renderRows(state.data); renderStats(state.data);
+    };
+  });
+  $('tbody').querySelectorAll('[data-kill]').forEach(btn=>{
+    btn.onclick = () => { const r = (state.data.rows||[]).find(x=>x.key===btn.dataset.kill); if(r) killGroup(r); };
+  });
+  $('tbody').querySelectorAll('[data-killpid]').forEach(btn=>{
+    btn.onclick = () => killPids([+btn.dataset.killpid], '结束这一个进程');
+  });
+  $('tbody').querySelectorAll('[data-ign]').forEach(btn=>{
+    btn.onclick = () => {
+      const k = btn.dataset.ign;
+      if(confirm(`不再列出「${k}」？\n\n它不会被动到，只是从列表里隐藏。随时可以在「忽略名单」里恢复。`)) setIgnore(k, true);
+    };
+  });
+  state.hidden = sysCount;
+}
+
+function updateSelUI(){
+  const n = state.sel.size;
+  $('killSel').textContent = `结束选中 (${n})`;
+  $('killSel').disabled = n === 0;
+}
+
+function renderStats(d){
+  const s = d.stats;
+  let html = `候选 <b>${s.groups}</b> 个应用 · 可一键释放 <span class="amber"><b>${s.cleanable}</b></span> 个`;
+  if(s.cleanable > 0){
+    const parts = [];
+    if(s.freeRam) parts.push(fmtMB(s.freeRam) + ' 内存');
+    if(s.freeVram) parts.push(fmtMB(s.freeVram) + ' 显卡内存');
+    if(parts.length) html += `（${parts.join(' + ')}）`;
+  }
+  if(s.confirm > 0) html += ` · 需你确认 <b>${s.confirm}</b> 个（${memText(s.confirmRam, s.confirmVram)}）`;
+  if(state.hidden && !state.showSys) html += ` · <em style="font-style:normal;color:var(--dim)">已隐藏 ${state.hidden} 个系统进程</em>`;
+  if(s.ignored) html += ` · <em style="font-style:normal;color:var(--dim)">已忽略 ${s.ignored} 个</em>`;
+  $('stat').innerHTML = html;
+}
+
+function renderHealth(d){
+  const w = (d.health && d.health.warns) || [];
+  const bar = $('warnbar');
+  if(!w.length){ bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.innerHTML = w.map(t=>`· ${esc(t)}`).join('<br>');
+}
+
+function renderIgnoreList(d){
+  const keys = (d.stats && d.stats.ignoredKeys) || [];
+  $('ignCount').textContent = keys.length;
+  $('ipList').innerHTML = keys.length
+    ? keys.map(k=>`<div class="ipi"><span>${esc(k)}</span><button data-unignore="${esc(k)}">恢复</button></div>`).join('')
+    : '<div class="iph">还没有忽略任何应用</div>';
+  $('ipList').querySelectorAll('[data-unignore]').forEach(b=>{
+    b.onclick = () => setIgnore(b.dataset.unignore, false);
+  });
+}
+
+function renderFoot(d){
+  const s = d.stats, parts = [];
+  parts.push(`采集 ${s.collectMs || 0} ms`);
+  if(s.sessCount) parts.push(`本次释放 ${s.sessCount} 个 · ${memText(s.sessRam, s.sessVram)}`);
+  else parts.push('本次还没释放过');
+  if(s.freedCount) parts.push(`累计 ${s.freedCount} 个 · ${memText(s.freedRam, s.freedVram)}（自 ${esc(s.freedSince||'')}）`);
+  parts.push('日志 monitor-log.txt');
+  if(d.ver) parts.push('v' + d.ver + ' · 本地离线');
+  $('foot2').textContent = parts.join(' · ');
+}
+
+/* ---------- 轮询 ---------- */
+async function tick(){
+  try{
+    const res = await fetch('/api/snapshot', {cache:'no-store'});
+    const d = await res.json();
+    state.data = d;
+    if(d.token) state.token = d.token;
+    $('dot').classList.remove('off');
+    renderSys(d); renderHealth(d);
+    renderConcl(d); renderRows(d); renderStats(d);
+    renderFoot(d);
+    renderIgnoreList(d);
+    updateSelUI();
+    $('clock').textContent = d.time;
+    if(document.activeElement !== $('thr')){
+      const opt = [...$('thr').options].map(o=>+o.value);
+      if(opt.includes(d.thresholdMin)) $('thr').value = String(d.thresholdMin);
+    }
+    if(d.event && d.event.time !== state.lastEventTime){
+      state.lastEventTime = d.event.time;
+      toast(`${d.event.time} ${d.event.text}`, d.event.ok);
+    }
+    const c = d.stats.cleanable;
+    document.title = c > 0 ? `AI 进程监控台 · ${c} 个可释放` : 'AI 进程监控台';
+  }catch(e){
+    $('dot').classList.add('off');
+    $('clock').textContent = '连接中断';
+  }
+}
+
+/* ---------- 动作 ---------- */
+async function postKill(pid, force){
+  const res = await fetch(`/kill?pid=${pid}${force?'&force=1':''}&t=${encodeURIComponent(state.token)}`, {method:'POST'});
+  if(!res.ok) toast('请求被拒绝（口令或来源校验失败）', false);
+  return res.ok;
+}
+
+async function killPids(pids, label, force){
+  let ok = true;
+  for(const p of pids){
+    if(!(await postKill(p, force))){ ok = false; break; }
+    await new Promise(r=>setTimeout(r, 350));
+  }
+  if(ok) toast(`${label}：已结束 ${pids.length} 个进程`);
+  setTimeout(tick, 900);
+  return ok;
+}
+
+async function killGroup(r){
+  if(!r.canKill) return;
+  const busy = r.status==='busy';
+  let msg = `结束「${r.label}」？\n\n${r.count} 个进程 · 空闲 ${r.idleText}\n占用：${memText(r.ramMB, r.vramMB)}\n${r.why||''}`;
+  if(busy){
+    msg += `\n\n⚠ 它正在跑任务${r.src ? `（${r.src}）` : ''}，现在结束会中断这次生成，没保存的进度会丢。`;
+  } else if(r.tier==='caution'){
+    msg += '\n\n注意：这可能是你正在用的程序，结束可能丢失未保存内容。';
+  }
+  if(!confirm(msg)) return;
+  if(busy){
+    if(!confirm(`再次确认：真的要中断「${r.label}」当前的生成吗？`)) return;
+  }
+  await killPids(r.pids, r.label, busy);
+}
+
+async function killSelected(){
+  const groups = (state.data.rows||[]).filter(r=>state.sel.has(r.key) && r.canKill);
+  if(!groups.length) return;
+  const list = groups.map(r=>`  ${r.label}（${r.count} 进程，${memText(r.ramMB, r.vramMB)}）${r.status==='busy'?' ← 正在跑任务':''}`).join('\n');
+  const busyCount = groups.filter(r=>r.status==='busy').length;
+  let msg = `确定结束这些应用？\n\n${list}\n\n共 ${groups.length} 个应用`;
+  if(busyCount) msg += `\n\n⚠ 其中 ${busyCount} 个正在跑任务，结束会中断生成。`;
+  if(!confirm(msg)) return;
+  for(const g of groups){ await killPids(g.pids, g.label, g.status==='busy'); }
+  state.sel.clear(); updateSelUI();
+}
+
+async function releaseAll(){
+  const groups = (state.data.rows||[]).filter(r=>r.canClean && r.canKill);
+  if(!groups.length){ toast('当前没有可一键释放的应用', false); return; }
+  const list = groups.map(r=>`  ${r.label}（空闲 ${r.idleText}，${memText(r.ramMB, r.vramMB)}）`).join('\n');
+  if(!confirm(`释放以下 ${groups.length} 个空转应用？\n\n${list}\n\n它们都没在跑任务，结束只会释放内存，不影响下次打开。`)) return;
+  let freed = 0;
+  for(const g of groups){ await killPids(g.pids, g.label); freed++; }
+  toast(`已释放 ${freed} 个应用`);
+}
+
+async function setIgnore(key, on){
+  const res = await fetch(`/ignore?ignore=${encodeURIComponent(key)}&on=${on?1:0}&t=${encodeURIComponent(state.token)}`, {method:'POST'});
+  if(!res.ok){ toast('请求被拒绝（口令或来源校验失败）', false); return; }
+  $('ipanel').hidden = true;
+  toast(on ? `已忽略 ${key}，不再提示` : `已恢复 ${key}`);
+  setTimeout(tick, 500);
+}
+
+/* ---------- 接线 ---------- */
+$('pause').onclick = () => {
+  state.paused = !state.paused;
+  $('pause').textContent = state.paused ? '继续刷新' : '暂停刷新';
+  $('pause').classList.toggle('ghost', !state.paused);
+};
+$('mode').onclick = () => {
+  state.detail = !state.detail;
+  $('mode').textContent = state.detail ? '简洁' : '详情';
+  try { localStorage.setItem('aimon.detail', state.detail ? '1':'0'); } catch(e){}
+  if(state.data){ renderRows(state.data); }
+};
+$('showSys').checked = state.showSys;
+$('showSys').onchange = e => {
+  state.showSys = e.target.checked;
+  try { localStorage.setItem('aimon.showSys', state.showSys ? '1':'0'); } catch(e){}
+  if(state.data){ renderRows(state.data); renderStats(state.data); }
+};
+$('ignoreBtn').onclick = () => { $('ipanel').hidden = !$('ipanel').hidden; };
+$('thr').onchange = e => { fetch(`/set?threshold=${+e.target.value*60}&t=${encodeURIComponent(state.token)}`, {method:'POST'}); };
+$('killSel').onclick = killSelected;
+$('release').onclick = releaseAll;
+$('clearSel').onclick = () => { state.sel.clear(); renderRows(state.data||{rows:[]}); updateSelUI(); };
+$('mode').textContent = state.detail ? '简洁' : '详情';
+
+tick();
+state.timer = setInterval(()=>{ if(!state.paused) tick(); }, 2200);
+</script>
+</body>
+</html>

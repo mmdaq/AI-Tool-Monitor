@@ -1,0 +1,851 @@
+﻿<#
+.SYNOPSIS
+    AI 工具进程监控台（ComfyUI / llama.cpp / LM Studio / Ollama 等）
+
+.DESCRIPTION
+    实时采集 GPU、显存、CPU、内存，并把所有“吃内存/吃显存”的后台进程列出来：
+    名称、端口、运行状态、空闲时长、内存、显存、GPU、CPU、清理建议。
+    通过一个本地网页面板展示（默认 http://127.0.0.1:8765），可勾选后手动结束进程。
+
+    空闲判定不是只看内存，而是分三层：
+      1) 队列/接口层：ComfyUI 读 /queue；llama.cpp、LM Studio 读 /slots；Ollama 读 /api/ps
+      2) 活动层：该进程的 GPU 引擎占用 & CPU 占用，有活动就刷新“最后活动时间”
+      3) 时间层：最后活动时间距今超过阈值（默认 15 分钟）才给“建议清理”
+    正在跑任务的进程一律标 busy，拒绝结束（手动点也不行）。
+
+.PARAMETER Serve
+    默认模式：起本地面板并打开浏览器。
+
+.PARAMETER Report
+    只在控制台打印一次快照，不起服务。
+
+.PARAMETER CleanIdle
+    控制台模式清理空闲目标（会二次确认）。
+
+.PARAMETER Port
+    面板端口，默认 8765，被占用时自动往后顺延。
+
+.PARAMETER Interval
+    刷新间隔秒数，默认 3。
+
+.PARAMETER IdleMinutes
+    判定“空闲到可以清理”的分钟数，默认 15。面板上可以随时改。
+
+.PARAMETER MinRamMB
+    额外纳入“其他”进程的内存门槛，默认 300 MB。
+
+.PARAMETER NoBrowser
+    起服务但不自动打开浏览器。
+
+.PARAMETER KeepLauncher
+    只结束目标进程，不关闭它残留的 cmd 启动窗口。
+
+.EXAMPLE
+    .\AI-Monitor.ps1
+    打开监控面板。
+
+.EXAMPLE
+    .\AI-Monitor.ps1 -Report
+    控制台看一次快照（适合排查）。
+
+.EXAMPLE
+    .\AI-Monitor.ps1 -CleanIdle -IdleMinutes 30
+    命令行清理空闲 30 分钟以上的进程。
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$Serve,
+    [switch]$Report,
+    [switch]$CleanIdle,
+    [int]$Port = 8765,
+    [int]$Interval = 3,
+    [int]$IdleMinutes = 15,
+    [int]$MinRamMB = 300,
+    [switch]$NoBrowser,
+    [switch]$KeepLauncher
+)
+
+$ErrorActionPreference = 'Continue'
+$script:Root = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$script:HtmlPath = Join-Path $script:Root 'dashboard.html'
+$script:LogPath  = Join-Path $script:Root 'monitor-log.txt'
+$script:Cores    = [Environment]::ProcessorCount
+$script:PrevCpu  = @{}
+$script:PrevTime = $null
+$script:RamTotalMB = 0.0
+$script:LastActive = @{}     # pid -> 最后一次看到活动的时间
+$script:FirstSeen  = @{}     # pid -> 第一次被看到的时间
+$script:HasGpuCounters = $true
+$script:LastRows = @()
+$script:LastEvent = $null
+$script:Hist = @{ cpu = @(); gpu = @(); ram = @(); vram = @() }
+
+# 访问 127.0.0.1 时不要被系统代理劫持
+foreach ($v in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy','NO_PROXY','no_proxy') {
+    Remove-Item -Path "env:$v" -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------- 基础工具
+
+function ToNum {
+    param($Value, [double]$Default = 0)
+    if ($null -eq $Value) { return $Default }
+    $d = 0.0
+    $clean = ([string]$Value) -replace '[^\d\.\-]', ''
+    if ([double]::TryParse($clean, [ref]$d)) { return $d }
+    return $Default
+}
+
+function Fmt-Size {
+    param([double]$MB)
+    if ($MB -le 0) { return '0 MB' }
+    if ($MB -ge 1024) { return ('{0:N1} GB' -f ($MB / 1024)) }
+    return ('{0:N0} MB' -f $MB)
+}
+
+function Fmt-Span {
+    param([double]$Seconds)
+    if ($Seconds -lt 0) { return '-' }
+    if ($Seconds -lt 60) { return ('{0:N0}秒' -f $Seconds) }
+    if ($Seconds -lt 3600) { return ('{0:N0}分' -f [math]::Floor($Seconds / 60)) }
+    if ($Seconds -lt 86400) { return ('{0:N0}时{1:N0}分' -f [math]::Floor($Seconds / 3600), [math]::Floor(($Seconds % 3600) / 60)) }
+    return ('{0:N0}天' -f [math]::Floor($Seconds / 86400))
+}
+
+function Write-LogLine {
+    param([string]$Text)
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
+    try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch {}
+}
+
+# 控制台对齐用（CJK 占两列）
+$script:WideRanges = @(
+    @(0x1100,0x115F), @(0x2E80,0x303E), @(0x3041,0x33FF), @(0x3400,0x4DBF),
+    @(0x4E00,0x9FFF), @(0xA000,0xA4CF), @(0xAC00,0xD7A3), @(0xF900,0xFAFF),
+    @(0xFE30,0xFE4F), @(0xFF00,0xFF60), @(0xFFE0,0xFFE6), @(0x20000,0x3FFFD)
+)
+function Test-WideChar {
+    param([int]$Code)
+    if ($Code -lt 0x1100) { return $false }
+    foreach ($r in $script:WideRanges) { if ($Code -ge $r[0] -and $Code -le $r[1]) { return $true } }
+    return $false
+}
+function Pad-Disp {
+    param([string]$Text, [int]$Width, [switch]$Right)
+    $Text = [string]$Text
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) { if (Test-WideChar ([int]$ch)) { $w += 2 } else { $w += 1 } }
+    if ($w -ge $Width) {
+        $sb = New-Object System.Text.StringBuilder
+        $acc = 0
+        foreach ($ch in $Text.ToCharArray()) {
+            $cw = if (Test-WideChar ([int]$ch)) { 2 } else { 1 }
+            if ($acc + $cw -gt $Width) { break }
+            [void]$sb.Append($ch); $acc += $cw
+        }
+        return $sb.ToString()
+    }
+    $pad = ' ' * ($Width - $w)
+    if ($Right) { return $pad + $Text }
+    return $Text + $pad
+}
+
+# ---------------------------------------------------------------- 采集
+
+function Get-GpuInfo {
+    if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { return $null }
+    $rows = & nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw,fan.speed --format=csv,noheader,nounits 2>$null
+    $list = @()
+    foreach ($r in $rows) {
+        if (-not $r) { continue }
+        $f = $r -split '\s*,\s*'
+        if ($f.Count -lt 9) { continue }
+        $list += [pscustomobject]@{
+            Index = [int](ToNum $f[0]); Name = ([string]$f[1]).Trim()
+            TotalMB = ToNum $f[2]; UsedMB = ToNum $f[3]; FreeMB = ToNum $f[4]
+            Util = ToNum $f[5]; Temp = [string]$f[6]; Power = [string]$f[7]; Fan = [string]$f[8]
+        }
+    }
+    return $list
+}
+
+# 单进程显存 / GPU 引擎占用：WMI 性能类比 Get-Counter 快一个数量级
+function Get-GpuProcessUsage {
+    $result = @{}
+    if (-not $script:HasGpuCounters) { return $result }
+    try {
+        $mem = Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction Stop
+        foreach ($m in $mem) {
+            if ($m.Name -notmatch '^pid_(\d+)') { continue }
+            $procId = [int]$Matches[1]
+            if (-not $result.ContainsKey($procId)) { $result[$procId] = @{ MemMB = 0.0; Util = 0.0 } }
+            $result[$procId].MemMB += (ToNum $m.DedicatedUsage) / 1MB
+        }
+    } catch { $script:HasGpuCounters = $false }
+    try {
+        $eng = Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction Stop
+        foreach ($m in $eng) {
+            if ($m.Name -notmatch '^pid_(\d+)') { continue }
+            $procId = [int]$Matches[1]
+            if (-not $result.ContainsKey($procId)) { $result[$procId] = @{ MemMB = 0.0; Util = 0.0 } }
+            $result[$procId].Util += (ToNum $m.UtilizationPercentage)
+        }
+    } catch {}
+    return $result
+}
+
+function Get-ListeningPortMap {
+    $map = @{}
+    $raw = & netstat -ano -p TCP 2>$null
+    foreach ($l in $raw) {
+        if ($l -notmatch '(?i)LISTENING') { continue }
+        $parts = @($l -split '\s+' | Where-Object { $_ -ne '' })
+        if ($parts.Count -lt 4) { continue }
+        $procId = [int](ToNum $parts[$parts.Count - 1])
+        if ($procId -le 0) { continue }
+        $port = [int](ToNum (($parts[1] -split ':')[-1]))
+        if ($port -le 0) { continue }
+        if (-not $map.ContainsKey($procId)) { $map[$procId] = @() }
+        if ($map[$procId] -notcontains $port) { $map[$procId] = $map[$procId] + $port }
+    }
+    return $map
+}
+
+function Invoke-Api {
+    param([int]$Port, [string]$Path, [string]$Method = 'Get', [int]$Timeout = 2)
+    if (-not $Port) { return $null }
+    try {
+        return Invoke-RestMethod -Uri ("http://127.0.0.1:{0}{1}" -f $Port, $Path) -Method $Method -TimeoutSec $Timeout -ErrorAction Stop
+    } catch { return $null }
+}
+
+# 给进程打标签
+function Get-ProcTag {
+    param([string]$Name, [string]$Cmd, [string]$PathStr)
+    if (-not $Cmd) { $Cmd = '' }
+    if (-not $PathStr) { $PathStr = '' }
+    if ($Cmd -match '(?i)comfyui' -and $Cmd -match '(?i)main\.py') { return 'ComfyUI' }
+    if ($Cmd -match '(?i)LM-?Studio|lmstudio' -or $PathStr -match '(?i)LM-?Studio') { return 'LM Studio' }
+    if ($Name -match '(?i)^(llama-server|llama-cli|llama-simple|server)\.exe' -and $Cmd -match '(?i)llama') { return 'llama.cpp' }
+    if ($Cmd -match '(?i)llama-server' -or $Cmd -match '(?i)llama\.cpp' -or $Name -match '(?i)^llama') { return 'llama.cpp' }
+    if ($Cmd -match '(?i)ollama' -or $Name -match '(?i)ollama') { return 'Ollama' }
+    if ($Cmd -match '(?i)vllm') { return 'vLLM' }
+    if ($Cmd -match '(?i)stable-?diffusion|sd-?webui|webui\.(bat|ps1)|a1111|forge') { return 'SD WebUI' }
+    if ($Cmd -match '(?i)text-generation-webui|koboldcpp|tabby|LocalAI') { return 'LLM 服务' }
+    return ''
+}
+
+function Get-ComfyQueueState {
+    param([int]$Port)
+    $q = Invoke-Api -Port $Port -Path '/queue'
+    if ($null -eq $q) { return $null }
+    $running = @($q.queue_running).Count
+    $pending = @($q.queue_pending).Count
+    $lastAct = $null
+    $h = Invoke-Api -Port $Port -Path '/history?max_items=8'
+    if ($h) {
+        $maxTs = [double]0
+        foreach ($name in $h.PSObject.Properties.Name) {
+            $e = $h.$name
+            try { $ct = [double]$e.prompt[3].create_time; if ($ct -gt $maxTs) { $maxTs = $ct } } catch {}
+            try {
+                foreach ($m in @($e.status.messages)) {
+                    $ts = [double]$m[1].timestamp
+                    if ($ts -gt $maxTs) { $maxTs = $ts }
+                }
+            } catch {}
+        }
+        if ($maxTs -gt 0) { $lastAct = [System.DateTimeOffset]::FromUnixTimeMilliseconds([int64]$maxTs).LocalDateTime }
+    }
+    return [pscustomobject]@{ Running = $running; Pending = $pending; LastAct = $lastAct }
+}
+
+# llama.cpp / LM Studio 的 /slots：有 is_processing 就是正在推理
+function Get-SlotsState {
+    param([int]$Port)
+    $slots = Invoke-Api -Port $Port -Path '/slots'
+    if ($null -eq $slots) { return $null }
+    $busy = @($slots | Where-Object { $_.is_processing -eq $true }).Count -gt 0
+    return [pscustomobject]@{ Busy = $busy; Count = @($slots).Count }
+}
+
+function Get-OllamaState {
+    param([int]$Port)
+    $ps = Invoke-Api -Port $Port -Path '/api/ps'
+    if ($null -eq $ps) { return $null }
+    return [pscustomobject]@{ Models = @($ps.models).Count; Busy = $false }
+}
+
+# ---------------------------------------------------------------- 快照
+
+function Get-MonitorSnapshot {
+    $now = Get-Date
+    $gpus = Get-GpuInfo
+    $gpuProc = Get-GpuProcessUsage
+    $portMap = Get-ListeningPortMap
+
+    # 需要命令行才能判断类型，只查相关名字，避免全量 WMI 太慢
+    $cim = @()
+    try {
+        $cim = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'python%' OR Name LIKE 'llama%' OR Name LIKE 'ollama%' OR Name LIKE 'LM%' OR Name LIKE 'node%' OR Name LIKE 'server%' OR Name LIKE 'kobold%' OR Name LIKE 'vllm%'" -ErrorAction SilentlyContinue)
+    } catch {}
+    $cmdByPid = @{}
+    foreach ($c in $cim) {
+        $cmdByPid[[int]$c.ProcessId] = [string]$c.CommandLine
+    }
+
+    # 进程采样（CPU% = 两次采样的 CPU 时间差）
+    $elapsed = 0.0
+    if ($script:PrevTime) { $elapsed = ($now - $script:PrevTime).TotalSeconds }
+
+    $procs = @{}
+    $all = @()
+    foreach ($pr in (Get-Process -ErrorAction SilentlyContinue)) {
+        $cpuSec = 0.0
+        try { if ($null -ne $pr.CPU) { $cpuSec = [double]$pr.CPU } } catch {}
+        $pct = 0.0
+        if ($elapsed -gt 0.2 -and $script:PrevCpu.ContainsKey([int]$pr.Id)) {
+            $delta = $cpuSec - $script:PrevCpu[[int]$pr.Id]
+            if ($delta -gt 0) { $pct = [math]::Round($delta / $elapsed / $script:Cores * 100, 1) }
+        }
+        $script:PrevCpu[[int]$pr.Id] = $cpuSec
+
+        $ws = 0.0
+        try { $ws = $pr.WorkingSet64 / 1MB } catch {}
+        $priv = 0.0
+        try { $priv = $pr.PrivateMemorySize64 / 1MB } catch {}
+        $startTime = $null
+        try { $startTime = $pr.StartTime } catch {}
+
+        $item = [pscustomobject]@{
+            Pid = [int]$pr.Id; Name = [string]$pr.ProcessName
+            MB = [math]::Round($ws, 1); PrivateMB = [math]::Round($priv, 1); CpuPct = $pct
+            GpuMB = 0.0; GpuUtil = 0.0
+            StartTime = $startTime
+            Cmd = [string]$cmdByPid[[int]$pr.Id]
+            Ports = $(if ($portMap.ContainsKey([int]$pr.Id)) { @($portMap[[int]$pr.Id]) } else { @() })
+        }
+        if ($gpuProc.ContainsKey([int]$pr.Id)) {
+            $item.GpuMB = [math]::Round($gpuProc[[int]$pr.Id].MemMB, 1)
+            $item.GpuUtil = [math]::Round([math]::Min(100.0, $gpuProc[[int]$pr.Id].Util), 1)
+        }
+        $procs[[int]$pr.Id] = $item
+        $all += $item
+    }
+    $script:PrevTime = $now
+
+    # 系统整体
+    if ($script:RamTotalMB -le 0) {
+        try { $script:RamTotalMB = [math]::Round((Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize / 1024, 1) } catch {}
+    }
+    $ramFreeMB = 0.0
+    try { $ramFreeMB = ToNum (Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes }
+    catch { try { $ramFreeMB = [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024, 1) } catch {} }
+    $cpuTotal = 0.0
+    try { $cpuTotal = [double](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime } catch {}
+
+    # ---- 挑出候选进程 ----
+    $thresholdSec = [double]$IdleMinutes * 60
+    $rows = @()
+    foreach ($p in $all) {
+        $tag = Get-ProcTag -Name $p.Name -Cmd $p.Cmd -PathStr ''
+        $isBig = ($p.MB -ge $MinRamMB) -or ($p.GpuMB -ge 300)
+        if (-not $tag -and -not $isBig) { continue }
+        if ($p.Name -match '(?i)memory compression|registry') { continue }
+
+        if (-not $script:FirstSeen.ContainsKey($p.Pid)) { $script:FirstSeen[$p.Pid] = $now }
+
+        # 端口：优先常见端口
+        $port = $null
+        if ($p.Ports.Count -gt 0) {
+            $prefer = @(8188, 8080, 1234, 11434, 8081, 7860, 5000)
+            foreach ($pf in $prefer) { if ($p.Ports -contains $pf) { $port = $pf; break } }
+            if (-not $port) { $port = [int]($p.Ports | Sort-Object)[0] }
+        }
+
+        # 接口层状态
+        $busy = $false
+        $note = ''
+        $lastSignal = $null
+        if ($tag -eq 'ComfyUI' -and $port) {
+            $cs = Get-ComfyQueueState -Port $port
+            if ($cs) {
+                $busy = ($cs.Running + $cs.Pending) -gt 0
+                $note = '队列 {0}运行/{1}排队' -f $cs.Running, $cs.Pending
+                if ($cs.LastAct) { $lastSignal = $cs.LastAct }
+            } else { $note = '接口无响应' }
+        } elseif (($tag -eq 'llama.cpp' -or $tag -eq 'LM Studio') -and $port) {
+            $ss = Get-SlotsState -Port $port
+            if ($ss) {
+                $busy = $ss.Busy
+                $note = if ($ss.Busy) { '推理中' } else { '槽位空闲 {0} 个' -f $ss.Count }
+            } else { $note = '无 /slots 接口' }
+        } elseif ($tag -eq 'Ollama' -and $port) {
+            $osd = Get-OllamaState -Port $port
+            if ($osd) { $note = '已加载模型 {0} 个' -f $osd.Models } else { $note = '接口无响应' }
+        }
+
+        # 活动层：GPU / CPU 有动静就算活着（AI 工具更敏感，普通程序更保守，避免误判系统进程）
+        $gpuThr = if ($tag) { 3 } else { 8 }
+        $cpuThr = if ($tag) { 5 } else { 10 }
+        $active = ($p.GpuUtil -ge $gpuThr) -or ($p.CpuPct -ge $cpuThr)
+        if ($busy -or $active) { $script:LastActive[$p.Pid] = $now }
+
+        $idleStart = $null
+        $idleKnown = $true
+        if ($script:LastActive.ContainsKey($p.Pid)) { $idleStart = $script:LastActive[$p.Pid] }
+        if ($lastSignal -and (-not $idleStart -or $lastSignal -gt $idleStart)) { $idleStart = $lastSignal }
+        if (-not $idleStart) {
+            if ($p.StartTime) { $idleStart = $p.StartTime }
+            else { $idleStart = $script:FirstSeen[$p.Pid]; $idleKnown = $false }
+        }
+        $idleSec = if ($idleStart) { [math]::Max(0, ($now - $idleStart).TotalSeconds) } else { 0 }
+        $idleText = if ($idleKnown) { Fmt-Span $idleSec } else { '—' }
+
+        $status = 'idle'; $statusText = '空闲'; $suggest = '正常'; $color = 'gray'
+        if ($busy) {
+            $status = 'busy'; $statusText = '运行中'; $suggest = '跑任务中·别关'; $color = 'cyan'
+        } elseif ($active) {
+            $status = 'active'; $statusText = '工作中'; $suggest = '正在用·保留'; $color = 'blue'
+        } elseif ($idleKnown -and $idleSec -ge $thresholdSec) {
+            if ($tag) { $suggest = '建议清理'; $color = 'amber' }
+            elseif ($p.GpuMB -ge 500) { $suggest = '占显存·可考虑关'; $color = 'amber' }
+        }
+
+        $extra = ''
+        if ($p.PrivateMB -gt 1024 -and $p.PrivateMB -gt ($p.MB * 3)) {
+            $extra = '提交 {0}' -f (Fmt-Size $p.PrivateMB)
+        }
+        if ($note -and $extra) { $note = "$note · $extra" } elseif ($extra) { $note = $extra }
+
+        if (-not $tag) { $tag = '其他' }
+
+        $rows += [pscustomobject]@{
+            Pid = $p.Pid; Name = $p.Name; Tag = $tag; Port = $port
+            Status = $status; StatusText = $statusText; Suggest = $suggest; Color = $color
+            Busy = $busy
+            IdleSec = $idleSec; IdleText = $idleText; IdleKnown = $idleKnown
+            RamMB = $p.MB; VramMB = $p.GpuMB; GpuUtil = $p.GpuUtil; CpuPct = $p.CpuPct
+            Note = $note
+            CanKill = (-not $busy)
+            StartTime = $p.StartTime
+            IsTool = ([bool]$tag -and $tag -ne '其他')
+            CanClean = ($suggest -eq '建议清理' -or $suggest -eq '占显存·可考虑关')
+        }
+    }
+
+    $rows = @($rows | Sort-Object @{ Expression = { if ($_.IsTool) { 1 } else { 0 } }; Descending = $true },
+                                     @{ Expression = { $_.VramMB }; Descending = $true },
+                                     @{ Expression = { $_.RamMB }; Descending = $true })
+
+    $cleanable = @($rows | Where-Object { $_.CanClean })
+    $script:LastRows = $rows
+
+    return [pscustomobject]@{
+        Time = $now
+        Gpus = $gpus
+        CpuPct = $cpuTotal
+        Cores = $script:Cores
+        RamTotalMB = $script:RamTotalMB
+        RamUsedMB = [math]::Round($script:RamTotalMB - $ramFreeMB, 1)
+        ProcCount = $all.Count
+        Rows = $rows
+        Threshold = $thresholdSec
+        Cleanable = $cleanable
+    }
+}
+
+# ---------------------------------------------------------------- 结束进程
+
+function Remove-Target {
+    param($Row)
+
+    $procId = [int]$Row.Pid
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if (-not $p) { return [pscustomobject]@{ Ok = $false; Msg = '进程已退出'; RamMB = 0; VramMB = 0 } }
+
+    $ramMB = [math]::Round($p.WorkingSet64 / 1MB, 1)
+    $vramMB = [math]::Round([double]$Row.VramMB, 1)
+    $gpuBefore = 0.0
+    $g = Get-GpuInfo
+    if ($g) { $gpuBefore = $g[0].UsedMB }
+
+    $parentId = $null
+    try { $parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue).ParentProcessId } catch {}
+
+    Write-LogLine ("结束 {0} pid={1} 空闲={2} 内存={3}MB 显存={4}MB" -f $Row.Tag, $procId, $Row.IdleText, $ramMB, $vramMB)
+
+    # ComfyUI 先中断，避免任务写到一半
+    if ($Row.Tag -eq 'ComfyUI' -and $Row.Port) {
+        [void](Invoke-Api -Port $Row.Port -Path '/interrupt' -Method 'Post' -Timeout 3)
+    }
+
+    try { [void]$p.CloseMainWindow() } catch {}
+    Start-Sleep -Milliseconds 800
+
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+        try { & taskkill.exe /PID $procId /T /F 2>&1 | Out-Null } catch {}
+        Start-Sleep -Milliseconds 700
+        if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+            try { Stop-Process -Id $procId -Force -ErrorAction Stop } catch {}
+        }
+    }
+    Start-Sleep -Milliseconds 400
+
+    $gone = -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)
+
+    # 关掉残留的启动器 cmd
+    $launcherClosed = $false
+    if ($gone -and $parentId -and -not $KeepLauncher) {
+        $pp = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
+        $pcmd = ''
+        if ($pp) { $pcmd = [string]$pp.CommandLine }
+        $kw = '(?i)comfy|llama|ollama|lm-?studio|vllm'
+        if ($pp -and $pp.Name -match '(?i)^(cmd|bash|sh)\.exe$' -and $pcmd -match $kw -and ($pcmd -match '(?i)\.(bat|cmd|sh)' -or $pcmd -match '(?i)main\.py')) {
+            try { Stop-Process -Id $parentId -Force -ErrorAction Stop; $launcherClosed = $true } catch {}
+        }
+    }
+
+    $freedVram = 0.0
+    $g2 = Get-GpuInfo
+    if ($g2 -and $gpuBefore -gt 0) { $freedVram = [math]::Max(0, $gpuBefore - $g2[0].UsedMB) }
+
+    if ($script:LastActive.ContainsKey($procId)) { $script:LastActive.Remove($procId) }
+    if ($script:FirstSeen.ContainsKey($procId)) { $script:FirstSeen.Remove($procId) }
+
+    $msg = if ($gone) { '已结束' } else { '结束失败（可能被保护）' }
+    Write-LogLine ("  -> {0}，释放内存≈{1}MB，显存≈{2}MB{3}" -f $msg, $ramMB, [math]::Round($vramMB, 0), $(if ($launcherClosed) { '，已关闭启动器' } else { '' }))
+
+    return [pscustomobject]@{ Ok = $gone; Msg = $msg; RamMB = $ramMB; VramMB = $vramMB; FreedV = $freedVram; Launcher = $launcherClosed }
+}
+
+# ---------------------------------------------------------------- 控制台输出
+
+function Show-ConsoleReport {
+    param($Snap)
+    try { Clear-Host } catch { Write-Host '' }
+    $sep = '─' * 108
+    Write-Host ('AI 进程监控  ' + $Snap.Time.ToString('yyyy-MM-dd HH:mm:ss') + ('   空闲阈值 {0} 分钟' -f ($Snap.Threshold / 60))) -ForegroundColor White
+    Write-Host $sep -ForegroundColor DarkGray
+    if ($Snap.Gpus) {
+        foreach ($g in $Snap.Gpus) {
+            $ratio = if ($g.TotalMB -gt 0) { $g.UsedMB / $g.TotalMB * 100 } else { 0 }
+            Write-Host ('[GPU{0}] {1}   显存 {2}/{3}' -f $g.Index, $g.Name, (Fmt-Size $g.UsedMB), (Fmt-Size $g.TotalMB)) -ForegroundColor Gray
+            Write-Host ('       利用 {0:N0}%   温度 {1}C   功耗 {2}W' -f $g.Util, $g.Temp, $g.Power) -ForegroundColor DarkGray
+        }
+    } else { Write-Host '[GPU] 无 nvidia-smi' -ForegroundColor DarkYellow }
+    Write-Host ('[CPU] {0} 线程 {1:N0}%    [RAM] {2}/{3}' -f $Snap.Cores, $Snap.CpuPct, (Fmt-Size $Snap.RamUsedMB), (Fmt-Size $Snap.RamTotalMB)) -ForegroundColor Gray
+    Write-Host $sep -ForegroundColor DarkGray
+
+    $hdr = (Pad-Disp 'PID' 7) + (Pad-Disp '名称' 26) + (Pad-Disp '类型' 11) + (Pad-Disp '端口' 6) +
+           (Pad-Disp '状态' 9) + (Pad-Disp '空闲' 11) + (Pad-Disp '内存' 9) + (Pad-Disp '显存' 9) +
+           (Pad-Disp 'GPU' 5) + (Pad-Disp 'CPU' 6) + '建议'
+    Write-Host $hdr -ForegroundColor DarkGray
+    foreach ($r in $Snap.Rows) {
+        $row = (Pad-Disp ([string]$r.Pid) 7) + (Pad-Disp $r.Name 26) + (Pad-Disp $r.Tag 11) +
+               (Pad-Disp $(if ($r.Port) { [string]$r.Port } else { '-' }) 6) +
+               (Pad-Disp $r.StatusText 9) + (Pad-Disp $r.IdleText 11) +
+               (Pad-Disp (Fmt-Size $r.RamMB) 9) + (Pad-Disp (Fmt-Size $r.VramMB) 9) +
+               (Pad-Disp ('{0:N0}%' -f $r.GpuUtil) 5) + (Pad-Disp ('{0:N1}%' -f $r.CpuPct) 6) + $r.Suggest
+        $col = switch ($r.Status) { 'busy' { 'Cyan' } 'active' { 'Gray' } default { if ($r.CanClean) { 'Yellow' } else { 'DarkGray' } } }
+        Write-Host $row -ForegroundColor $col
+    }
+    Write-Host $sep -ForegroundColor DarkGray
+    $sumRam = 0.0; $sumVram = 0.0
+    foreach ($c in $Snap.Cleanable) { $sumRam += $c.RamMB; $sumVram += $c.VramMB }
+    Write-Host ('共 {0} 个候选进程，可清理 {1} 个' -f $Snap.Rows.Count, $Snap.Cleanable.Count + $(if ($Snap.Cleanable.Count) { '，可回收 ≈ ' + (Fmt-Size $sumRam) + ' 内存 / ' + (Fmt-Size $sumVram) + ' 显存' } else { '' })) -ForegroundColor $(if ($Snap.Cleanable.Count) { 'Yellow' } else { 'DarkGray' })
+}
+
+# ---------------------------------------------------------------- 内置 HTTP 服务
+
+$csCode = @'
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+public class MiniDash
+{
+    private static TcpListener _listener;
+    private static Thread _thread;
+    public static string Page = "<h1>loading</h1>";
+    public static string Json = "{}";
+    public static readonly ConcurrentQueue<int> KillQueue = new ConcurrentQueue<int>();
+    public static readonly ConcurrentQueue<string> ConfigQueue = new ConcurrentQueue<string>();
+    private static bool _running;
+
+    public static int Start(int startPort)
+    {
+        for (int p = startPort; p < startPort + 30; p++)
+        {
+            try
+            {
+                var l = new TcpListener(IPAddress.Loopback, p);
+                l.Start();
+                _listener = l;
+                _running = true;
+                _thread = new Thread(Loop);
+                _thread.IsBackground = true;
+                _thread.Start();
+                return p;
+            }
+            catch { }
+        }
+        return -1;
+    }
+
+    public static void Stop()
+    {
+        _running = false;
+        try { if (_listener != null) _listener.Stop(); } catch { }
+    }
+
+    private static void Loop()
+    {
+        while (_running)
+        {
+            TcpClient c = null;
+            try { c = _listener.AcceptTcpClient(); }
+            catch { break; }
+            try { Handle(c); } catch { }
+            try { if (c != null) c.Close(); } catch { }
+        }
+    }
+
+    private static void Handle(TcpClient c)
+    {
+        c.ReceiveTimeout = 4000;
+        NetworkStream s = c.GetStream();
+        StreamReader r = new StreamReader(s, Encoding.ASCII);
+        string req = r.ReadLine();
+        if (req == null) return;
+        string[] parts = req.Split(' ');
+        string method = parts.Length > 1 ? parts[0] : "GET";
+        string path = parts.Length > 1 ? parts[1] : "/";
+        string h;
+        while ((h = r.ReadLine()) != null && h.Length > 0) { }
+
+        string type = "text/html; charset=utf-8";
+        string body;
+
+        if (path.StartsWith("/api/snapshot"))
+        {
+            body = Json; type = "application/json; charset=utf-8";
+        }
+        else if (path.StartsWith("/kill"))
+        {
+            int pid = 0;
+            int i = path.IndexOf("pid=");
+            if (i >= 0)
+            {
+                string v = path.Substring(i + 4);
+                int amp = v.IndexOf('&');
+                if (amp >= 0) v = v.Substring(0, amp);
+                int.TryParse(v.Trim(), out pid);
+            }
+            if (pid > 0) KillQueue.Enqueue(pid);
+            body = "{\"ok\":true,\"pid\":" + pid + "}";
+            type = "application/json; charset=utf-8";
+        }
+        else if (path.StartsWith("/set"))
+        {
+            if (path.Length > 5) ConfigQueue.Enqueue(path.Substring(5));
+            body = "{\"ok\":true}"; type = "application/json; charset=utf-8";
+        }
+        else if (path.StartsWith("/ping")) { body = "pong"; type = "text/plain; charset=utf-8"; }
+        else if (path.StartsWith("/favicon")) { body = ""; type = "text/plain"; }
+        else { body = Page; }
+
+        byte[] bytes = Encoding.UTF8.GetBytes(body == null ? "" : body);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("HTTP/1.1 200 OK\r\n");
+        sb.Append("Content-Type: ").Append(type).Append("\r\n");
+        sb.Append("Content-Length: ").Append(bytes.Length).Append("\r\n");
+        sb.Append("Cache-Control: no-store, no-cache\r\n");
+        sb.Append("Connection: close\r\n\r\n");
+        byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
+        s.Write(head, 0, head.Length);
+        if (bytes.Length > 0) { s.Write(bytes, 0, bytes.Length); }
+        s.Flush();
+    }
+}
+'@
+
+if (-not ('MiniDash' -as [type])) {
+    Add-Type -TypeDefinition $csCode -Language CSharp -ErrorAction Stop | Out-Null
+}
+
+# ---------------------------------------------------------------- JSON 组装
+
+function ConvertTo-DashJson {
+    param($Snap)
+
+    # 历史曲线（保留最近 40 个点）
+    $g0 = if ($Snap.Gpus -and $Snap.Gpus.Count -gt 0) { $Snap.Gpus[0] } else { $null }
+    $gpuUtil = if ($g0) { [math]::Round($g0.Util, 1) } else { 0 }
+    $vramPct = if ($g0 -and $g0.TotalMB -gt 0) { [math]::Round($g0.UsedMB / $g0.TotalMB * 100, 1) } else { 0 }
+    $ramPct = if ($Snap.RamTotalMB -gt 0) { [math]::Round($Snap.RamUsedMB / $Snap.RamTotalMB * 100, 1) } else { 0 }
+    foreach ($k in @('cpu','gpu','ram','vram')) { }
+    $script:Hist['cpu']  += [math]::Round($Snap.CpuPct, 1)
+    $script:Hist['gpu']  += $gpuUtil
+    $script:Hist['ram']  += $ramPct
+    $script:Hist['vram'] += $vramPct
+    foreach ($k in @('cpu','gpu','ram','vram')) {
+        while ($script:Hist[$k].Count -gt 40) { $script:Hist[$k] = @($script:Hist[$k][1..($script:Hist[$k].Count - 1)]) }
+    }
+
+    $rows = @()
+    foreach ($r in $Snap.Rows) {
+        $rows += [ordered]@{
+            pid = $r.Pid; name = $r.Name; tag = $r.Tag
+            port = $(if ($r.Port) { [int]$r.Port } else { 0 })
+            status = $r.Status; statusText = $r.StatusText
+            idleSec = [int]$r.IdleSec; idleText = $r.IdleText; idleKnown = [bool]$r.IdleKnown
+            ramMB = [int]$r.RamMB; vramMB = [int]$r.VramMB
+            gpu = [math]::Round($r.GpuUtil, 1); cpu = [math]::Round($r.CpuPct, 1)
+            suggest = $r.Suggest; canKill = [bool]$r.CanKill; canClean = [bool]$r.CanClean
+            isTool = [bool]$r.IsTool
+            note = $r.Note
+        }
+    }
+
+    $sumRam = 0.0; $sumVram = 0.0
+    foreach ($c in $Snap.Cleanable) { $sumRam += $c.RamMB; $sumVram += $c.VramMB }
+
+    $obj = [ordered]@{
+        time = $Snap.Time.ToString('HH:mm:ss')
+        interval = $Interval
+        threshold = [int]$Snap.Threshold
+        thresholdMin = [int]($Snap.Threshold / 60)
+        sys = [ordered]@{
+            cpu = [math]::Round($Snap.CpuPct, 1)
+            cores = $Snap.Cores
+            ramUsed = [int]$Snap.RamUsedMB
+            ramTotal = [int]$Snap.RamTotalMB
+            procCount = $Snap.ProcCount
+            gpu = $(if ($g0) { [ordered]@{
+                name = $g0.Name; util = $gpuUtil
+                memUsed = [int]$g0.UsedMB; memTotal = [int]$g0.TotalMB
+                temp = $g0.Temp; power = $g0.Power; free = [int]$g0.FreeMB
+            } } else { $null })
+        }
+        hist = [ordered]@{ cpu = $script:Hist['cpu']; gpu = $script:Hist['gpu']; ram = $script:Hist['ram']; vram = $script:Hist['vram'] }
+        stats = [ordered]@{
+            rows = $Snap.Rows.Count; cleanable = $Snap.Cleanable.Count
+            freeRam = [int]$sumRam; freeVram = [int]$sumVram
+        }
+        rows = $rows
+        event = $script:LastEvent
+    }
+    return ($obj | ConvertTo-Json -Depth 6 -Compress)
+}
+
+# ---------------------------------------------------------------- 主流程
+
+function Invoke-KillRequest {
+    param([int]$TargetPid)
+    $row = $script:LastRows | Where-Object { $_.Pid -eq $TargetPid } | Select-Object -First 1
+    if (-not $row) {
+        $script:LastEvent = @{ time = (Get-Date -Format 'HH:mm:ss'); ok = $false; text = "PID $TargetPid 已不在列表中" }
+        return
+    }
+    if ($row.Busy) {
+        $script:LastEvent = @{ time = (Get-Date -Format 'HH:mm:ss'); ok = $false; text = "PID $TargetPid 正在跑任务，已拒绝结束" }
+        Write-LogLine ("拒绝结束 pid={0}：状态 busy" -f $TargetPid)
+        return
+    }
+    $res = Remove-Target -Row $row
+    $txt = '{0} {1}：{2}，释放 {3} 内存' -f $row.Tag, $TargetPid, $res.Msg, (Fmt-Size $res.RamMB)
+    if ($res.VramMB -gt 0) { $txt += (' / {0} 显存' -f (Fmt-Size $res.VramMB)) }
+    if ($res.Launcher) { $txt += '（已关启动器）' }
+    $script:LastEvent = @{ time = (Get-Date -Format 'HH:mm:ss'); ok = [bool]$res.Ok; text = $txt }
+    Write-Host $txt -ForegroundColor $(if ($res.Ok) { 'Green' } else { 'Red' })
+}
+
+if ($Report) {
+    $snap = Get-MonitorSnapshot
+    Show-ConsoleReport -Snap $snap
+    return
+}
+
+if ($CleanIdle) {
+    $snap = Get-MonitorSnapshot
+    Show-ConsoleReport -Snap $snap
+    $cands = $snap.Cleanable
+    if ($cands.Count -eq 0) { Write-Host '没有达到阈值的空闲进程。' -ForegroundColor DarkGray; return }
+    Write-Host ''
+    Write-Host ('准备结束 {0} 个空闲进程：' -f $cands.Count) -ForegroundColor Yellow
+    foreach ($c in $cands) { Write-Host ('  PID {0}  {1}  空闲 {2}  内存 {3}  显存 {4}' -f $c.Pid, $c.Tag, $c.IdleText, (Fmt-Size $c.RamMB), (Fmt-Size $c.VramMB)) -ForegroundColor Yellow }
+    $ans = ''
+    try { $ans = Read-Host '确认结束？输入 y 回车确认' } catch { $ans = '' }
+    if ($ans -notmatch '^(y|Y|yes|YES)$') { Write-Host '已取消。' -ForegroundColor DarkGray; return }
+    foreach ($c in $cands) {
+        $r = Remove-Target -Row $c
+        Write-Host ('PID {0}：{1}，释放 {2}' -f $c.Pid, $r.Msg, (Fmt-Size $r.RamMB)) -ForegroundColor $(if ($r.Ok) { 'Green' } else { 'Red' })
+    }
+    return
+}
+
+# 默认：起面板
+$htmlText = ''
+if (Test-Path -LiteralPath $script:HtmlPath) {
+    try { $htmlText = Get-Content -LiteralPath $script:HtmlPath -Raw -Encoding UTF8 } catch {}
+}
+if (-not $htmlText) { $htmlText = '<h1 style="font-family:sans-serif">dashboard.html 缺失，请把它和脚本放在同一目录</h1>' }
+[MiniDash]::Page = $htmlText
+
+$actualPort = [MiniDash]::Start($Port)
+if ($actualPort -le 0) {
+    Write-Host '无法监听本地端口（8765-8794 都被占用），请用 -Port 指定其它端口。' -ForegroundColor Red
+    return
+}
+
+$url = "http://127.0.0.1:$actualPort/"
+Write-Host ('监控面板已启动：' + $url) -ForegroundColor Green
+Write-Host '关闭此窗口或按 Ctrl+C 即停止监控（不会影响被监控的进程）。' -ForegroundColor DarkGray
+Write-LogLine ('面板启动 port={0}' -f $actualPort)
+
+if (-not $NoBrowser) { try { Start-Process $url } catch {} }
+
+# 预热 CPU 采样
+foreach ($pr in (Get-Process -ErrorAction SilentlyContinue)) {
+    try { if ($null -ne $pr.CPU) { $script:PrevCpu[[int]$pr.Id] = [double]$pr.CPU } } catch {}
+}
+$script:PrevTime = Get-Date
+Start-Sleep -Milliseconds 900
+
+$htmlStamp = (Get-Item -LiteralPath $script:HtmlPath -ErrorAction SilentlyContinue).LastWriteTime
+
+while ($true) {
+    $frameStart = Get-Date
+
+    $cfg = ''
+    while ([MiniDash]::ConfigQueue.TryDequeue([ref]$cfg)) {
+        if ($cfg -match '(?i)threshold=(\d+)') {
+            $IdleMinutes = [int]$Matches[1]
+            Write-LogLine ('阈值改为 {0} 分钟' -f $IdleMinutes)
+        }
+    }
+
+    $kpid = 0
+    while ([MiniDash]::KillQueue.TryDequeue([ref]$kpid)) {
+        Invoke-KillRequest -TargetPid $kpid
+    }
+
+    # 热重载页面
+    $fi = Get-Item -LiteralPath $script:HtmlPath -ErrorAction SilentlyContinue
+    if ($fi -and $fi.LastWriteTime -ne $htmlStamp) {
+        try { [MiniDash]::Page = (Get-Content -LiteralPath $script:HtmlPath -Raw -Encoding UTF8); $htmlStamp = $fi.LastWriteTime } catch {}
+    }
+
+    $snap = Get-MonitorSnapshot
+    [MiniDash]::Json = ConvertTo-DashJson -Snap $snap
+
+    $cost = ((Get-Date) - $frameStart).TotalSeconds
+    $remain = [math]::Max(0.3, $Interval - $cost)
+    Start-Sleep -Milliseconds ([int]($remain * 1000))
+}

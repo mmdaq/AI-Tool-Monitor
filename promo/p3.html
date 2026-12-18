@@ -1,0 +1,41 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{font-family:"Microsoft YaHei UI",sans-serif;background:#0b0f14;color:#e8eef6;overflow:hidden}
+.wrap{position:relative;width:100%;height:100%;padding:56px;display:flex;flex-direction:column;justify-content:center;background:
+ radial-gradient(820px 600px at 85% -10%, rgba(62,207,142,.13), transparent 62%), #0b0f14;}
+.kicker{font-size:19px;color:#3ecf8e;letter-spacing:2px;font-weight:700}
+h1{font-size:54px;font-weight:800;margin-top:10px;letter-spacing:-1px}
+.sub{font-size:20px;color:#94a2b3;margin-top:12px;line-height:1.6}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:30px}
+.card{background:#111823;border:1px solid #1f2937;border-radius:13px;padding:20px 22px}
+.card .n{font-size:14px;color:#586674;letter-spacing:1px}
+.card .t{font-size:25px;font-weight:800;margin-top:5px}
+.card .d{font-size:17px;color:#8e9dae;line-height:1.55;margin-top:8px}
+.stamp{margin-top:22px;display:flex;align-items:center;gap:16px;background:rgba(62,207,142,.09);border:1px solid rgba(62,207,142,.28);border-radius:13px;padding:18px 22px}
+.stamp .x{font-size:32px;font-weight:800;color:#3ecf8e}
+.stamp .txt{font-size:20px;color:#cfe0d9}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}
+.c{border-radius:13px;padding:18px 20px;border:1px solid #1f2937;background:#0e141c}
+.c .s{font-size:15px;letter-spacing:1px;color:#6f7d8c}
+.c .v{font-size:22px;font-weight:800;margin-top:6px}
+.c.grey .v{color:#b9c7d6}
+.c.green{border-color:rgba(62,207,142,.35);background:rgba(62,207,142,.07)}
+.c.green .v{color:#3ecf8e}
+.c .note{font-size:16px;color:#8e9dae;margin-top:6px}
+</style></head><body><div class="wrap">
+<div class="kicker">HOW IT JUDGES · 判定逻辑</div>
+<h1>不是 CPU 0% 就叫"空闲"</h1>
+<div class="sub">四条同时满足，才认定"这个程序可以关"。少一条它只会写"还在动，不算空转"，不会催你。</div>
+<div class="grid">
+<div class="card"><div class="n">条件 01</div><div class="t">队列里没活</div><div class="d">ComfyUI 的 queue、任务槽位都是空的</div></div>
+<div class="card"><div class="n">条件 02</div><div class="t">没有 GPU / CPU 活动</div><div class="d">不是瞬间掉到 0，而是持续无计算</div></div>
+<div class="card"><div class="n">条件 03</div><div class="t">超过空闲阈值</div><div class="d">默认 15 分钟没动静，可自己改</div></div>
+<div class="card"><div class="n">条件 04</div><div class="t">内存还压着</div><div class="d">低于门槛不展示，避免刷屏</div></div>
+</div>
+<div class="stamp"><div class="x">4 / 4</div><div class="txt">全部满足 → 进入候选，标"结束"（可安全关闭）</div></div>
+<div class="cmp">
+<div class="c grey"><div class="s">少一条时，它写的是</div><div class="v">还在动，不算空转</div><div class="note">有未保存文件、正在跑任务的，标"强制"</div></div>
+<div class="c green"><div class="s">四条都满足时</div><div class="v">空闲 ≈16 分钟 · 可安全关闭</div><div class="note">要你勾选 + 再确认一次才动手</div></div>
+</div>
+</div></body></html>

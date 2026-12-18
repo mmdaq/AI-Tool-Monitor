@@ -1,0 +1,7 @@
+AI 进程监控台 v1.0.0
+构建时间：2026-12-01 10:26:30
+主程序：AI-Monitor.exe  150.5 KB
+SHA256：52064F2BFBE6BC24CCD3FCE719CF502E7CF7E2D0E85B97C5807E1944A1123A86
+
+校验方法：Windows 里执行  certutil -hashfile AI-Monitor.exe SHA256
+若哈希与上面不一致，说明文件在传输中被改动，请不要运行。

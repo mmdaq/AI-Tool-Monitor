@@ -1,0 +1,44 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{font-family:"Microsoft YaHei UI",sans-serif;background:#0b0f14;color:#e8eef6;overflow:hidden}
+.wrap{position:relative;width:100%;height:100%;padding:56px;display:flex;flex-direction:column;justify-content:center;background:
+ radial-gradient(760px 560px at 20% 0%, rgba(62,207,142,.13), transparent 60%),
+ radial-gradient(700px 600px at 100% 100%, rgba(70,140,255,.10), transparent 60%), #0b0f14;}
+h1{font-size:54px;font-weight:800;letter-spacing:-1px;line-height:1.22}
+h1 em{font-style:normal;color:#3ecf8e}
+.sub{font-size:20px;color:#94a2b3;margin-top:14px;line-height:1.6}
+.desk{margin-top:34px;border-radius:16px;padding:26px;background:
+ linear-gradient(160deg, rgba(255,255,255,.04), rgba(255,255,255,.01)), #10161e;
+ border:1px solid #1c2531;box-shadow:0 28px 64px rgba(0,0,0,.6);position:relative;overflow:hidden}
+.desk .st{position:absolute;left:26px;right:26px;top:26px;font-size:14px;color:#4d5a68;letter-spacing:1px}
+.card{margin-top:30px;background:#212a35;border:1px solid #2e3947;border-radius:12px;padding:22px 26px 18px 26px;position:relative;
+ box-shadow:0 18px 40px rgba(0,0,0,.45)}
+.card .bar{position:absolute;left:0;top:14px;bottom:14px;width:5px;border-radius:3px;background:#3ecf8e}
+.card .t{font-size:26px;font-weight:800;color:#f2f6fb}
+.card .b{font-size:19px;line-height:1.6;color:#c6d2df;margin-top:10px}
+.card .b b{color:#fff;font-weight:700}
+.card .f{font-size:16px;color:#78879a;margin-top:16px}
+.card .x{position:absolute;right:18px;top:14px;font-size:20px;color:#7b8899}
+.cap{margin-top:14px;font-size:16px;color:#5d6b7a}
+.rows{margin-top:28px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.item{background:#111823;border:1px solid #1f2937;border-radius:12px;padding:18px}
+.item .t{font-size:21px;font-weight:800}
+.item .d{font-size:16px;color:#8e9dae;margin-top:7px;line-height:1.5}
+.note{margin-top:22px;font-size:17px;color:#5d6b7a;text-align:center}
+</style></head><body><div class="wrap">
+<h1>它自己会提醒，<br>但只在你<em>该知道</em>的时候</h1>
+<div class="sub">某个程序真的空转很久、又占着大块内存、还确认能安全关——托盘才弹这一张卡。</div>
+<div class="desk"><div class="st">屏幕右下角 · 不抢焦点</div>
+<div class="card"><div class="bar"></div><div class="x">×</div>
+<div class="t">有 1 个应用在空转，能省 ≈ 1.5 GB</div>
+<div class="b"><b>豆包</b> 已经 ≈16 分钟没动静，还占用 <b>1.5 GB</b>。点这里打开面板，可以一键释放。</div>
+<div class="f">点卡片打开面板 · 10 秒后自动消失</div></div></div>
+<div class="cap">按实际界面复刻：同样的文案、同样的配色、同样的 10 秒自动消失</div>
+<div class="rows">
+<div class="item"><div class="t">10 分钟冷却</div><div class="d">同一件事不重复骚扰</div></div>
+<div class="item"><div class="t">你在用就不弹</div><div class="d">3 分钟内有键鼠输入就安静</div></div>
+<div class="item"><div class="t">通知关了也能弹</div><div class="d">系统通知被关走自绘卡片</div></div>
+</div>
+<div class="note">提醒只是告诉你"有这么个东西"，关不关还是你决定。</div>
+</div></body></html>

@@ -1,0 +1,7 @@
+{
+  "idleMinutes": 15,
+  "minRamMB": 300,
+  "ignore": ["dwm", "explorer"],
+  "notify": true,
+  "freed": { "count": 14, "ramMB": 18357, "vramMB": 41806, "since": "2026-11-26" }
+}
